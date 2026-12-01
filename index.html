@@ -99,6 +99,13 @@ input[type=file]{display:none}
       </div>
     </div>
     <div id="map"></div>
+    <div class="row" style="justify-content:space-between;margin-top:8px">
+      <span id="offInfo" class="muted">Noch kein Gebiet offline gespeichert</span>
+      <div class="row">
+        <button id="saveAreaBtn" class="primary">Gebiet offline speichern</button>
+        <button id="clearAreaBtn">Löschen</button>
+      </div>
+    </div>
   </div>
 
   <div class="card c-list">
@@ -241,19 +248,21 @@ $('file').addEventListener('change', async e => {
 });
 
 /* ---------- Karte ---------- */
-let map = null, layers = {}, stoneLayer = null, meMarker = null, accCircle = null, line = null, follow = true;
+const NATIVE_MAX = 19;
+let map = null, layers = {}, stoneLayer = null, areaLayer = null, meMarker = null, accCircle = null, line = null, follow = true;
 function initMap(){
   if(!window.L){ $('map').innerHTML = '<div class="muted" style="padding:12px">Karte konnte nicht geladen werden (kein Internet?).</div>'; return; }
   map = L.map('map', {maxZoom: 22}).setView([48.9, 11.4], 7);
   const att = '© Bayerische Vermessungsverwaltung (CC BY 4.0)';
-  layers.dop = L.tileLayer.wms('https://geoservices.bayern.de/od/wms/dop/v1/dop40', {layers: 'by_dop40c', format: 'image/jpeg', maxZoom: 22, attribution: att});
-  layers.flst = L.tileLayer.wms('https://geoservices.bayern.de/od/wms/alkis/v1/parzellarkarte', {layers: 'by_alkis_parzellarkarte_umr_gelb', format: 'image/png', transparent: true, maxZoom: 22, attribution: att});
-  layers.osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 22, maxNativeZoom: 19, attribution: '© OpenStreetMap'});
+  layers.dop = L.tileLayer.wms('https://geoservices.bayern.de/od/wms/dop/v1/dop40', {layers: 'by_dop40c', format: 'image/jpeg', maxZoom: 22, maxNativeZoom: NATIVE_MAX, attribution: att});
+  layers.flst = L.tileLayer.wms('https://geoservices.bayern.de/od/wms/alkis/v1/parzellarkarte', {layers: 'by_alkis_parzellarkarte_umr_gelb', format: 'image/png', transparent: true, maxZoom: 22, maxNativeZoom: NATIVE_MAX, attribution: att});
+  layers.osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 22, maxNativeZoom: NATIVE_MAX, attribution: '© OpenStreetMap'});
+  areaLayer = L.layerGroup().addTo(map);
   stoneLayer = L.layerGroup().addTo(map);
   let v = 'dopflst'; try{ v = localStorage.getItem(KEY + '_layer') || v; }catch(e){}
   $('layerSel').value = v; setLayer(v);
   map.on('dragstart', () => setFollow(false));
-  drawStones(); fitStones();
+  drawStones(); fitStones(); drawAreas();
 }
 function setLayer(v){
   if(!map) return;
@@ -296,6 +305,81 @@ function selectPoint(i, scroll = true){
 }
 $('layerSel').onchange = e => setLayer(e.target.value);
 $('followBtn').onclick = () => setFollow(!follow);
+
+/* ---------- Gebiet offline speichern ---------- */
+const AREA_KEY = KEY + '_gebiete';
+let downloading = false;
+function loadAreas(){ try{ return JSON.parse(localStorage.getItem(AREA_KEY) || '[]'); }catch(e){ return []; } }
+function saveAreas(a){ try{ localStorage.setItem(AREA_KEY, JSON.stringify(a)); }catch(e){} }
+function drawAreas(){
+  if(!map) return;
+  areaLayer.clearLayers();
+  const a = loadAreas();
+  a.forEach(g => L.rectangle(g.b, {color: '#2e7d32', weight: 2, dashArray: '6 4', fill: false, interactive: false}).addTo(areaLayer));
+  const n = a.reduce((s, g) => s + (g.ok || 0), 0);
+  $('offInfo').textContent = a.length ? `Offline: ${a.length} Gebiet${a.length > 1 ? 'e' : ''}, ${n.toLocaleString('de-DE')} Kacheln (grün gestrichelt)` : 'Noch kein Gebiet offline gespeichert';
+}
+function activeLayers(){ return [layers.dop, layers.flst, layers.osm].filter(l => map.hasLayer(l)); }
+function tileUrls(bounds, zMin, zMax){
+  const urls = [];
+  for(const layer of activeLayers()){
+    for(let z = zMin; z <= zMax; z++){
+      const nw = map.project(bounds.getNorthWest(), z).divideBy(256).floor();
+      const se = map.project(bounds.getSouthEast(), z).divideBy(256).floor();
+      const keep = layer._tileZoom; layer._tileZoom = z;           // für {z} in der URL
+      for(let x = nw.x; x <= se.x; x++) for(let y = nw.y; y <= se.y; y++){
+        const c = L.point(x, y); c.z = z; urls.push(layer.getTileUrl(c));
+      }
+      layer._tileZoom = keep;
+    }
+  }
+  return urls;
+}
+$('saveAreaBtn').onclick = async () => {
+  if(!map || downloading) return;
+  const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+  if(!sw){ msg('Offline-Speicher noch nicht bereit – Seite einmal neu laden.'); return; }
+  if(!navigator.onLine){ msg('Zum Herunterladen braucht es Internet.'); return; }
+  const b = map.getBounds(), z0 = Math.max(12, Math.min(map.getZoom() - 2, NATIVE_MAX));
+  const urls = tileUrls(b, z0, NATIVE_MAX);
+  if(urls.length > 8000){ msg(`Ausschnitt zu groß (${urls.length.toLocaleString('de-DE')} Kacheln). Bitte weiter hineinzoomen.`); return; }
+  const mb = Math.round(urls.length * 0.03);
+  if(!confirm(`Sichtbaren Ausschnitt offline speichern?\n\n${urls.length.toLocaleString('de-DE')} Kacheln (Zoom ${z0}–${NATIVE_MAX}), ca. ${mb} MB.\nDauert je nach Netz ein paar Minuten.`)) return;
+  try{ if(navigator.storage && navigator.storage.persist) await navigator.storage.persist(); }catch(e){}
+  downloading = true; $('saveAreaBtn').textContent = 'Lade … 0 %';
+  const id = Date.now();
+  const areas = loadAreas(); areas.push({id, b: [[b.getSouth(), b.getWest()], [b.getNorth(), b.getEast()]], n: urls.length, ok: 0}); saveAreas(areas);
+  drawAreas();
+  // in Paketen à 250 Kacheln, damit der Hintergrund-Download nicht abgebrochen wird
+  job = {id, urls, pos: 0, done: 0, failed: 0, total: urls.length};
+  nextBatch();
+};
+let job = null;
+function nextBatch(){
+  const sw = navigator.serviceWorker.controller;
+  if(!job || !sw) return;
+  const batch = job.urls.slice(job.pos, job.pos + 250);
+  sw.postMessage({type: 'download', id: job.id, urls: batch});
+}
+if('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => {
+  const d = e.data || {}; if(d.type !== 'progress' || !job || d.id !== job.id) return;
+  const done = job.done + d.done, failed = job.failed + d.failed;
+  $('saveAreaBtn').textContent = `Lade … ${Math.floor(done / job.total * 100)} %`;
+  if(d.done < d.total) return;                                     // Paket noch nicht fertig
+  job.done = done; job.failed = failed; job.pos += d.total;
+  if(job.pos < job.total){ nextBatch(); return; }
+  downloading = false; $('saveAreaBtn').textContent = 'Gebiet offline speichern';
+  const a = loadAreas(); const g = a.find(x => x.id === job.id); if(g){ g.ok = job.total - job.failed; saveAreas(a); }
+  drawAreas();
+  msg(job.failed ? `Gebiet gespeichert, ${job.failed} von ${job.total} Kacheln fehlgeschlagen – bei Bedarf nochmal speichern.` : `Gebiet gespeichert: ${job.total.toLocaleString('de-DE')} Kacheln, jetzt auch offline verfügbar.`);
+  job = null;
+});
+$('clearAreaBtn').onclick = async () => {
+  if(downloading) return;
+  if(!confirm('Alle offline gespeicherten Gebiete löschen?')) return;
+  try{ await caches.delete('gsf-gebiete'); }catch(e){}
+  saveAreas([]); drawAreas(); msg('Offline-Gebiete gelöscht.');
+};
 
 /* ---------- Liste ---------- */
 function renderList(){
