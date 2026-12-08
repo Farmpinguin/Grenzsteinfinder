@@ -1,5 +1,5 @@
 // Grenzsteinfinder – Offline-Speicher (Pabst Precision Farming Kit)
-const VERSION = 'gsf-v6';
+const VERSION = 'gsf-v7';
 const APP = [
   './', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png',
   'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css',
@@ -18,7 +18,7 @@ self.addEventListener('install', e => {
 });
 
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== VERSION && k !== TILES && k !== GEBIETE).map(k => caches.delete(k))))
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('gsf-') && ![VERSION, TILES, GEBIETE].includes(k)).map(k => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 
